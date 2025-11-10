@@ -116,7 +116,9 @@ def get_patron_borrowed_books(patron_id: str) -> List[Dict]:
         ORDER BY br.borrow_date
     ''', (patron_id,)).fetchall()
     conn.close()
-    
+
+    # This for loop has been modified to include the borrow_record ID column in the borrowed_books list
+    # This change simplifies the calculation for late fees when returning a book
     borrowed_books = []
     for record in records:
         borrowed_books.append({
@@ -125,7 +127,8 @@ def get_patron_borrowed_books(patron_id: str) -> List[Dict]:
             'author': record['author'],
             'borrow_date': datetime.fromisoformat(record['borrow_date']),
             'due_date': datetime.fromisoformat(record['due_date']),
-            'is_overdue': datetime.now() > datetime.fromisoformat(record['due_date'])
+            'is_overdue': datetime.now() > datetime.fromisoformat(record['due_date']),
+            'record_id': record['id']
         })
     
     return borrowed_books
@@ -141,14 +144,26 @@ def get_patron_borrow_count(patron_id: str) -> int:
     return count
 
 def insert_book(title: str, author: str, isbn: str, total_copies: int, available_copies: int) -> bool:
-    """Insert a new book into the database."""
+    """Insert a new book into the database. If there is an existing book with the same isbn, increase the # of copies"""
     conn = get_db_connection()
+    dupes = conn.execute('''
+                SELECT * FROM books WHERE isbn = ?
+            ''', (isbn, )).fetchone()
+    conn.commit()
     try:
-        conn.execute('''
-            INSERT INTO books (title, author, isbn, total_copies, available_copies)
-            VALUES (?, ?, ?, ?, ?)
-        ''', (title, author, isbn, total_copies, available_copies))
-        conn.commit()
+        if dupes:
+            dupe = {'id': dupes[0], 'total_copies': dupes[4], 'available_copies': dupes[5]}
+            conn.execute('''
+                UPDATE books SET total_copies = total_copies + ? WHERE id = ?
+            ''', (available_copies, dupes['id']))
+            conn.commit()
+            update_book_availability(dupes['id'], available_copies)
+        else:
+            conn.execute('''
+                INSERT INTO books (title, author, isbn, total_copies, available_copies)
+                VALUES (?, ?, ?, ?, ?)
+            ''', (title, author, isbn, total_copies, available_copies))
+            conn.commit()
         conn.close()
         return True
     except Exception as e:
@@ -184,18 +199,55 @@ def update_book_availability(book_id: int, change: int) -> bool:
         conn.close()
         return False
 
-def update_borrow_record_return_date(patron_id: str, book_id: int, return_date: datetime) -> bool:
+def update_borrow_record_return_date(record_id: int, return_date: datetime) -> bool:
     """Update the return date for a borrow record."""
+    #  NOTE: This was originally updating ALL records with the matching book and patron IDs.
+    #  I have altered it to only change the record with the correct record ID within the database.
+    #  This will keep the book return function consistent.
     conn = get_db_connection()
     try:
         conn.execute('''
             UPDATE borrow_records 
             SET return_date = ? 
-            WHERE patron_id = ? AND book_id = ? AND return_date IS NULL
-        ''', (return_date.isoformat(), patron_id, book_id))
+            WHERE id = ? AND return_date IS NULL
+        ''', (return_date.isoformat(), record_id))
         conn.commit()
         conn.close()
         return True
     except Exception as e:
         conn.close()
         return False
+
+def get_patron_borrow_records(patron_id: str) -> List[Dict]:
+    """Fetch a patron's borrowing history"""
+    conn = get_db_connection()
+    records = conn.execute('''
+            SELECT * FROM borrow_records where patron_id = ? 
+            ORDER BY borrow_date
+        ''', (patron_id, )).fetchall()
+    conn.close()
+
+    # Different append operations are present in case a book is still checked out and thus has a null value in its
+    # return_date entry
+    history = []
+    if records:
+        for record in records:
+            if record['return_date']:
+                history.append({
+                    'record_id': record['id'],
+                    'patron_id': record['patron_id'],
+                    'book_id': record['book_id'],
+                    'borrow_date': datetime.fromisoformat(record['borrow_date']),
+                    'due_date': datetime.fromisoformat(record['due_date']),
+                    'return_date': datetime.fromisoformat(record['return_date'])
+                })
+            else:
+                history.append({
+                    'record_id': record['id'],
+                    'patron_id': record['patron_id'],
+                    'book_id': record['book_id'],
+                    'borrow_date': datetime.fromisoformat(record['borrow_date']),
+                    'due_date': datetime.fromisoformat(record['due_date']),
+                    'return_date': record['return_date']
+                })
+    return history
